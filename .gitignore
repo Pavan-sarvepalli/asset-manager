@@ -7,3 +7,5 @@ __pycache__/
 dist/
 cookies.txt
 requirements.txt.bak
+.env.*
+!.env.example

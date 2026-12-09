@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify
+from flask import Flask, abort, request, jsonify
 from flask_sqlalchemy import SQLAlchemy
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash
@@ -6,20 +6,61 @@ from dotenv import load_dotenv
 from datetime import datetime
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user, UserMixin
 from werkzeug.security import check_password_hash
+import json
 import os
+from time import sleep
+import click
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from pathlib import Path
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 
 load_dotenv()
 
+
+def required_setting(name):
+    file_path = os.getenv(f'{name}_FILE')
+    value = Path(file_path).read_text().removesuffix('\n') if file_path else os.getenv(name)
+    if not value:
+        raise RuntimeError(f'Set {name} or {name}_FILE')
+    return value
+
+
 app = Flask(__name__)
 CORS(app, supports_credentials=True, origins=[os.getenv('FRONTEND_URL', 'http://localhost:5173')])
 
-app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL')
+app.config['SQLALCHEMY_DATABASE_URI'] = required_setting('DATABASE_URL')
 db = SQLAlchemy(app)
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-secret-change-this')
+app.config['SECRET_KEY'] = required_setting('SECRET_KEY')
+app.config['SESSION_COOKIE_SECURE'] = os.getenv('SESSION_COOKIE_SECURE', 'false').lower() == 'true'
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 login_manager = LoginManager()
 login_manager.init_app(app)
+
+@app.before_request
+def require_api_session():
+    if (request.path.startswith('/api/') and request.endpoint != 'login'
+            and request.method != 'OPTIONS' and not current_user.is_authenticated):
+        return jsonify({'error': 'Authentication required'}), 401
+
+
+@app.get('/healthz')
+def health():
+    return {'status': 'ok'}
+
+
+@app.get('/readyz')
+def readiness():
+    try:
+        db.session.execute(text('SELECT 1'))
+    except SQLAlchemyError:
+        return {'status': 'unavailable'}, 503
+    return {'status': 'ready'}
+
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -97,6 +138,71 @@ class AssetHistory(db.Model):
             'returned_date': self.returned_date.isoformat() if self.returned_date else None,
             'notes': self.notes
         }
+
+class HistoryOutbox(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    asset_id = db.Column(db.Integer, nullable=False)
+    history = db.Column(db.JSON, nullable=True)
+    delivered_at = db.Column(db.DateTime, index=True)
+
+
+def history_snapshot(asset_id):
+    rows = AssetHistory.query.filter_by(asset_id=asset_id).order_by(
+        AssetHistory.assigned_date.desc(), AssetHistory.id.desc()
+    )
+    return [row.to_dict() for row in rows]
+
+
+def enqueue_history(asset_id, deleted=False):
+    records = None if deleted else history_snapshot(asset_id)
+    db.session.add(HistoryOutbox(asset_id=asset_id, history=records))
+
+
+def uses_outbox_history():
+    return os.getenv('HISTORY_OUTBOX_WRITES', 'false').lower() == 'true'
+
+
+def latest_history_event(asset_id):
+    return HistoryOutbox.query.filter_by(asset_id=asset_id).order_by(HistoryOutbox.id.desc()).first()
+
+
+def record_assignment(asset_id, previous_user, new_user, notes=None):
+    now = datetime.utcnow()
+    if uses_outbox_history():
+        latest = latest_history_event(asset_id)
+        if latest is None or latest.history is None:
+            abort(503, description='Assignment history has not been backfilled')
+        records = [dict(record) for record in latest.history]
+        if previous_user:
+            current = next((row for row in records if row['returned_date'] is None), None)
+            if current:
+                current['returned_date'] = now.isoformat()
+        if new_user is not None:
+            records.insert(0, {
+                'id': max((row['id'] for row in records), default=0) + 1,
+                'asset_id': asset_id,
+                'user_name': new_user,
+                'assigned_date': now.isoformat(),
+                'returned_date': None,
+                'notes': notes,
+            })
+        db.session.add(HistoryOutbox(asset_id=asset_id, history=records))
+        return
+
+    changed = False
+    if previous_user:
+        current = AssetHistory.query.filter_by(asset_id=asset_id, returned_date=None).order_by(
+            AssetHistory.assigned_date.desc(), AssetHistory.id.desc()
+        ).first()
+        if current is not None:
+            current.returned_date = now
+            changed = True
+    if new_user is not None:
+        db.session.add(AssetHistory(asset_id=asset_id, user_name=new_user, assigned_date=now, notes=notes))
+        changed = True
+    if changed:
+        enqueue_history(asset_id)
+
 
 # ============================================================
 # MAINTENANCE LOG — repair / service history per asset
@@ -229,6 +335,9 @@ def create_asset():
     )
 
     db.session.add(new_asset)
+    if uses_outbox_history() or os.getenv('HISTORY_SERVICE_READS', 'false').lower() == 'required':
+        db.session.flush()
+        db.session.add(HistoryOutbox(asset_id=new_asset.id, history=[]))
     db.session.commit()
 
     return jsonify(new_asset.to_dict()), 201  # 201 = "created successfully"
@@ -247,7 +356,7 @@ def get_asset(asset_id):
     # UPDATE — edit an existing asset
 @app.route('/api/assets/<int:asset_id>', methods=['PUT'])
 def update_asset(asset_id):
-    asset = Asset.query.get_or_404(asset_id)
+    asset = Asset.query.filter_by(id=asset_id).with_for_update().first_or_404()
     data = request.get_json()
 
     old_user = asset.current_user  # remember who had it before this update
@@ -259,33 +368,13 @@ def update_asset(asset_id):
         if field in data:
             setattr(asset, field, data[field])
 
-    # If marked Available, clear the current user and close their history record
     if data.get('status') == 'Available':
         if old_user:
-            last_record = AssetHistory.query.filter_by(
-                asset_id=asset_id, returned_date=None
-            ).order_by(AssetHistory.assigned_date.desc()).first()
-            if last_record:
-                last_record.returned_date = datetime.utcnow()
+            record_assignment(asset_id, old_user, None)
         asset.current_user = None
         asset.assigned_date = None
-
-    # If current_user was changed to someone new (not via /assign, but via Edit form),
-    # close the old history record and create a new one
-    elif 'current_user' in data and data['current_user'] != old_user and data['current_user']:
-        if old_user:
-            last_record = AssetHistory.query.filter_by(
-                asset_id=asset_id, returned_date=None
-            ).order_by(AssetHistory.assigned_date.desc()).first()
-            if last_record:
-                last_record.returned_date = datetime.utcnow()
-
-        new_record = AssetHistory(
-            asset_id=asset_id,
-            user_name=data['current_user'],
-            assigned_date=datetime.utcnow()
-        )
-        db.session.add(new_record)
+    elif data.get('current_user') and data['current_user'] != old_user:
+        record_assignment(asset_id, old_user, data['current_user'])
         asset.assigned_date = datetime.utcnow()
 
     db.session.commit()
@@ -294,8 +383,9 @@ def update_asset(asset_id):
 # DELETE — remove an asset
 @app.route('/api/assets/<int:asset_id>', methods=['DELETE'])
 def delete_asset(asset_id):
-    asset = Asset.query.get_or_404(asset_id)
+    asset = Asset.query.filter_by(id=asset_id).with_for_update().first_or_404()
     db.session.delete(asset)
+    enqueue_history(asset_id, deleted=True)
     db.session.commit()
     return jsonify({'message': f'Asset {asset_id} deleted successfully'})
 
@@ -306,28 +396,13 @@ def delete_asset(asset_id):
 # ASSIGN — give an asset to a user (creates history record + updates asset)
 @app.route('/api/assets/<int:asset_id>/assign', methods=['POST'])
 def assign_asset(asset_id):
-    asset = Asset.query.get_or_404(asset_id)
+    asset = Asset.query.filter_by(id=asset_id).with_for_update().first_or_404()
     data = request.get_json()
     new_user = data.get('user_name')
 
-    # If someone currently has this asset, close out their history record
-    if asset.current_user:
-        last_record = AssetHistory.query.filter_by(
-            asset_id=asset_id, returned_date=None
-        ).order_by(AssetHistory.assigned_date.desc()).first()
-        if last_record:
-            last_record.returned_date = datetime.utcnow()
-
-    # Create a new history record for the new user
-    new_record = AssetHistory(
-        asset_id=asset_id,
-        user_name=new_user,
-        assigned_date=datetime.utcnow(),
-        notes=data.get('notes')
-    )
-    db.session.add(new_record)
-
-    # Update the asset's "current" info
+    if not isinstance(new_user, str) or not new_user.strip():
+        return jsonify({'error': 'user_name is required'}), 400
+    record_assignment(asset_id, asset.current_user, new_user, notes=data.get('notes'))
     asset.current_user = new_user
     asset.assigned_date = datetime.utcnow()
     asset.status = 'In Use'
@@ -338,9 +413,35 @@ def assign_asset(asset_id):
 # VIEW HISTORY — get the full assignment timeline for one asset
 @app.route('/api/assets/<int:asset_id>/history', methods=['GET'])
 def get_asset_history(asset_id):
-    Asset.query.get_or_404(asset_id)  # confirm asset exists
-    records = AssetHistory.query.filter_by(asset_id=asset_id).order_by(AssetHistory.assigned_date.desc()).all()
-    return jsonify([record.to_dict() for record in records])
+    Asset.query.get_or_404(asset_id)
+    mode = 'required' if uses_outbox_history() else os.getenv('HISTORY_SERVICE_READS', 'false').lower()
+    if mode in {'true', 'required'}:
+        projected = read_projected_history(asset_id)
+        if projected is not None:
+            return jsonify(projected)
+        if mode == 'required':
+            return jsonify({'error': 'Assignment history temporarily unavailable'}), 503
+    return jsonify(history_snapshot(asset_id))
+
+
+def read_projected_history(asset_id):
+    latest = HistoryOutbox.query.with_entities(HistoryOutbox.id).filter_by(
+        asset_id=asset_id
+    ).order_by(HistoryOutbox.id.desc()).first()
+    if latest is None:
+        return None
+
+    try:
+        with urlopen(history_request(f'/internal/history/assets/{asset_id}'), timeout=2) as response:
+            if response.headers.get('X-History-Event-ID') == str(latest.id):
+                history = json.load(response)
+                if isinstance(history, list):
+                    return history
+    except (OSError, HTTPException, RuntimeError, ValueError) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+        app.logger.warning('History service request failed (%s)', type(error).__name__)
+    return None
 
 # ============================================================
 # MAINTENANCE LOG ROUTES
@@ -625,11 +726,10 @@ def me():
 
 def create_default_admin():
     """Creates a default admin account if none exists yet."""
-    admin_username = os.getenv('DEFAULT_ADMIN_USERNAME', 'admin')
-    admin_password = os.getenv('DEFAULT_ADMIN_PASSWORD', 'admin123')
-
     existing_admin = User.query.filter_by(role='admin').first()
     if not existing_admin:
+        admin_username = required_setting('DEFAULT_ADMIN_USERNAME')
+        admin_password = required_setting('DEFAULT_ADMIN_PASSWORD')
         admin = User(username=admin_username, role='admin')
         admin.set_password(admin_password)
         db.session.add(admin)
@@ -638,6 +738,121 @@ def create_default_admin():
     else:
         print('Admin account already exists, skipping default admin creation.')
 
+@app.cli.command('backfill-history')
+def backfill_history():
+    enqueued = 0
+    for (asset_id,) in Asset.query.with_entities(Asset.id).order_by(Asset.id).all():
+        # Serialize the seed snapshot with assignment updates and deletions.
+        asset = Asset.query.filter_by(id=asset_id).with_for_update().first()
+        if asset is not None and not HistoryOutbox.query.filter_by(asset_id=asset_id).first():
+            enqueue_history(asset_id)
+            enqueued += 1
+        db.session.commit()
+    click.echo(f'Queued {enqueued} existing asset histories.')
+
+
+def history_request(path, body=None):
+    service_url = required_setting('HISTORY_SERVICE_URL').rstrip('/')
+    token = required_setting('HISTORY_SERVICE_TOKEN')
+    return Request(
+        f'{service_url}{path}', data=body,
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+    )
+
+
+def send_history_event(event):
+    body = json.dumps({
+        'event_id': event.id, 'asset_id': event.asset_id, 'history': event.history,
+    }).encode()
+    with urlopen(history_request('/internal/history/events', body), timeout=5) as response:
+        if response.status != 204:
+            raise RuntimeError('History service did not acknowledge the event')
+
+
+def deliver_history_batch():
+    events = HistoryOutbox.query.filter_by(delivered_at=None).order_by(HistoryOutbox.id).limit(100).all()
+    for event in events:
+        send_history_event(event)
+        event.delivered_at = datetime.utcnow()
+        db.session.commit()
+    db.session.rollback()
+    return len(events)
+
+
+@app.cli.command('deliver-history')
+@click.option('--watch', is_flag=True, help='Keep delivering and retry network failures.')
+def deliver_history(watch):
+    while True:
+        try:
+            count = deliver_history_batch()
+        except (OSError, HTTPException, RuntimeError) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            db.session.rollback()
+            if not watch:
+                raise click.ClickException(str(error)) from error
+            click.echo(f'History delivery paused: {error}', err=True)
+            sleep(5)
+            continue
+        if not watch:
+            click.echo(f'Delivered {count} history events.')
+            return
+        if count == 0:
+            sleep(2)
+
+
+@app.cli.command('replay-history')
+def replay_history():
+    # Each event is a full snapshot. A deletion is represented by a null snapshot.
+    latest_ids = db.select(db.func.max(HistoryOutbox.id)).group_by(HistoryOutbox.asset_id)
+    events = HistoryOutbox.query.filter(HistoryOutbox.id.in_(latest_ids)).order_by(HistoryOutbox.id)
+    count = 0
+    for event in events.yield_per(100):
+        try:
+            send_history_event(event)
+        except (OSError, HTTPException, RuntimeError) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            raise click.ClickException(
+                f'Replay stopped at event {event.id} after {count} snapshots. '
+                f'Fix the service connection and rerun ({type(error).__name__}).'
+            ) from error
+        count += 1
+    click.echo(f'Replayed {count} latest history snapshots.')
+
+
+@app.cli.command('compare-history')
+def compare_history():
+    mismatches = []
+    assets = Asset.query.with_entities(Asset.id).order_by(Asset.id).all()
+    for (asset_id,) in assets:
+        try:
+            with urlopen(history_request(f'/internal/history/assets/{asset_id}'), timeout=5) as response:
+                projected = json.load(response)
+        except HTTPError as error:
+            error.close()
+            if error.code != 404:
+                raise click.ClickException(f'History service returned HTTP {error.code}') from error
+            projected = None
+        if uses_outbox_history():
+            event = latest_history_event(asset_id)
+            expected = event.history if event is not None else None
+        else:
+            expected = history_snapshot(asset_id)
+        if projected is None or projected != expected:
+            mismatches.append(asset_id)
+    pending = HistoryOutbox.query.filter_by(delivered_at=None).count()
+    if mismatches or pending:
+        raise click.ClickException(f'Mismatched asset IDs: {mismatches}. Pending events: {pending}.')
+    click.echo(f'Compared {len(assets)} asset histories. No mismatches or pending events.')
+
+
+@app.cli.command('init-db')
+def init_db():
+    db.create_all()
+    create_default_admin()
+
+
 if __name__ == '__main__':
     with app.app_context():
         db.create_all()
@@ -645,5 +860,5 @@ if __name__ == '__main__':
     app.run(
         host=os.getenv('FLASK_HOST', '127.0.0.1'),
         port=int(os.getenv('FLASK_PORT', 5000)),
-        debug=True
+        debug=False
     )

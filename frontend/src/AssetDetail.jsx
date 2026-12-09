@@ -4,6 +4,7 @@ import AddAssetModal from './AddAssetModal'
 function AssetDetail({ assetId, onClose, onAssetChanged }) {
   const [asset, setAsset] = useState(null)
   const [history, setHistory] = useState([])
+  const [historyError, setHistoryError] = useState(false)
   const [maintenance, setMaintenance] = useState([])
   const [tab, setTab] = useState('overview')
   const [showEdit, setShowEdit] = useState(false)
@@ -13,13 +14,27 @@ function AssetDetail({ assetId, onClose, onAssetChanged }) {
       .then((res) => res.json())
       .then(setAsset)
 
-    fetch(`${import.meta.env.VITE_API_URL}/api/assets/${assetId}/history`, { credentials: 'include' })
-      .then((res) => res.json())
+    const historyRequest = new AbortController()
+    setHistory([])
+    setHistoryError(false)
+    fetch(`${import.meta.env.VITE_API_URL}/api/assets/${assetId}/history`, {
+      credentials: 'include',
+      signal: historyRequest.signal,
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error('Unable to load assignment history')
+        return res.json()
+      })
       .then(setHistory)
+      .catch((error) => {
+        if (error.name !== 'AbortError') setHistoryError(true)
+      })
 
     fetch(`${import.meta.env.VITE_API_URL}/api/assets/${assetId}/maintenance`, { credentials: 'include' })
       .then((res) => res.json())
       .then(setMaintenance)
+
+    return () => historyRequest.abort()
   }, [assetId])
 
   if (!asset) return null
@@ -100,7 +115,8 @@ function AssetDetail({ assetId, onClose, onAssetChanged }) {
 
           {tab === 'history' && (
             <div className="space-y-3">
-              {history.length === 0 && <p className="text-slate-400 text-sm">No assignment history yet.</p>}
+              {historyError && <p role="alert" className="text-slate-600 text-sm">Assignment history is temporarily unavailable.</p>}
+              {!historyError && history.length === 0 && <p className="text-slate-400 text-sm">No assignment history yet.</p>}
               {history.map((h) => (
                 <div key={h.id} className="border border-slate-200 rounded-lg p-4">
                   <div className="flex justify-between">

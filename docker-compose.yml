@@ -2,30 +2,93 @@ services:
   db:
     image: postgres:16
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: pass@123
+      POSTGRES_USER: asset_manager
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: asset_manager
     volumes:
       - pgdata:/var/lib/postgresql/data
-    restart: always
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "asset_manager", "-d", "asset_manager"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
 
   backend:
-    image: pavansarvepalli/asset-manager-backend:V.1
-    ports:
-      - "5000:5000"
-    env_file:
-      - ./backend/.env.docker
+    build: ./backend
+    command: ["sh", "-ec", "flask --app app init-db && exec gunicorn --bind 0.0.0.0:5000 --access-logfile - app:app"]
+    environment:
+      DATABASE_URL: postgresql://asset_manager:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/asset_manager
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:?Set DEFAULT_ADMIN_USERNAME in .env}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:?Set DEFAULT_ADMIN_PASSWORD in .env}
+      FLASK_HOST: 0.0.0.0
+      HISTORY_SERVICE_READS: ${HISTORY_SERVICE_READS:-false}
+      HISTORY_OUTBOX_WRITES: ${HISTORY_OUTBOX_WRITES:-false}
+      HISTORY_SERVICE_URL: http://history:5001
+      HISTORY_SERVICE_TOKEN: ${HISTORY_SERVICE_TOKEN:-}
     depends_on:
-      - db
-    restart: always
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/readyz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
 
   frontend:
-    image: pavansarvepalli/asset-manager-frontend:V.1
+    build: ./frontend
     ports:
-      - "8080:80"
+      - "127.0.0.1:${APP_PORT:-8090}:80"
     depends_on:
-      - backend
-    restart: always
+      backend:
+        condition: service_healthy
+
+  history-db:
+    profiles: ["history"]
+    image: postgres:16
+    environment:
+      POSTGRES_USER: history_service
+      POSTGRES_PASSWORD: ${HISTORY_POSTGRES_PASSWORD:-}
+      POSTGRES_DB: assignment_history
+    volumes:
+      - historypgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "history_service", "-d", "assignment_history"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  history:
+    profiles: ["history"]
+    build: ./backend
+    command: ["gunicorn", "--bind", "0.0.0.0:5001", "history_service:create_app()"]
+    environment:
+      HISTORY_DATABASE_URL: postgresql://history_service:${HISTORY_POSTGRES_PASSWORD:-}@history-db:5432/assignment_history
+      HISTORY_SERVICE_TOKEN: ${HISTORY_SERVICE_TOKEN:-}
+    depends_on:
+      history-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/readyz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  history-delivery:
+    profiles: ["history"]
+    build: ./backend
+    command: ["flask", "--app", "app", "deliver-history", "--watch"]
+    environment:
+      DATABASE_URL: postgresql://asset_manager:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/asset_manager
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      HISTORY_SERVICE_URL: http://history:5001
+      HISTORY_SERVICE_TOKEN: ${HISTORY_SERVICE_TOKEN:-}
+    depends_on:
+      backend:
+        condition: service_healthy
+      history:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  historypgdata:

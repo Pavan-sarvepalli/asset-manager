@@ -1,0 +1,19 @@
+---
+- name: Verify tools on Jenkins build agents
+  hosts: jenkins_agents
+  gather_facts: false
+  tasks:
+    - name: Check tools available to the Jenkins service account
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop:
+        - [git, --version]
+        - [python3, --version]
+        - [node, --version]
+        - [npm, --version]
+        - [docker, version]
+        - [gitleaks, version]
+        - [trivy, --version]
+        - [sonar-scanner, --version]
+        - [aws, --version]
+      changed_when: false
