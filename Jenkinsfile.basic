@@ -1,0 +1,71 @@
+pipeline {
+    agent { label 'asset-manager-ci' }
+
+    options {
+        skipDefaultCheckout()
+    }
+
+    parameters {
+        booleanParam(name: 'PUBLISH_TO_ECR', defaultValue: false,
+            description: 'Enable only after ECR repositories and the Jenkins AWS role are ready')
+    }
+
+    environment {
+        AWS_DEFAULT_REGION = 'ap-south-2'
+        AWS_ACCOUNT_ID = '117055831074'
+        IMAGE_TAG = "basic-${BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Git Checkout') {
+            steps {
+                git branch: 'devsecops/eks-baseline',
+                    url: 'https://github.com/Pavan-sarvepalli/asset-manager.git'
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('asset-manager-sonarqube') {
+                    sh 'sonar-scanner'
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                sh '''
+                    set -eu
+                    docker build -t "asset-manager-backend:$IMAGE_TAG" backend
+                    docker build --build-arg VITE_API_URL= -t "asset-manager-frontend:$IMAGE_TAG" frontend
+                '''
+            }
+        }
+
+        stage('Push to ECR') {
+            when {
+                expression { params.PUBLISH_TO_ECR }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    account="$(aws sts get-caller-identity --query Account --output text)"
+                    test "$account" = "$AWS_ACCOUNT_ID"
+
+                    registry="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com"
+                    DOCKER_CONFIG="$(mktemp -d)"
+                    export DOCKER_CONFIG
+                    trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                    password="$(aws ecr get-login-password)"
+                    printf '%s' "$password" | docker login --username AWS --password-stdin "$registry"
+                    unset password
+
+                    for image in asset-manager-backend asset-manager-frontend; do
+                        docker tag "$image:$IMAGE_TAG" "$registry/$image:$IMAGE_TAG"
+                        docker push "$registry/$image:$IMAGE_TAG"
+                    done
+                '''
+            }
+        }
+    }
+}
