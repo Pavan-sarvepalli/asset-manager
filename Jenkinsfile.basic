@@ -56,6 +56,7 @@ pipeline {
                     DOCKER_CONFIG="$(mktemp -d)"
                     export DOCKER_CONFIG
                     trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                    set +x
                     password="$(aws ecr get-login-password)"
                     printf '%s' "$password" | docker login --username AWS --password-stdin "$registry"
                     unset password
